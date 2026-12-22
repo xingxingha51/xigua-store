@@ -199,27 +199,61 @@ final class AnisetteProvisionerTests: XCTestCase
         Data((0..<16).map { _ in UInt8.random(in: .min ... .max) })
     }
 
-    /// 默认服务器能用我们的身份完成注册。走的是真实的苹果接口,但不涉及 Apple ID。
-    func testProvisioningSucceedsAtTheDefaultServer() async throws
+    /// 拿 adi.pb 向服务器要头。返回 nil 表示服务器不认(-45061)。
+    private func machineID(at server: String, identifier: Data, adiPb: String) async throws -> String?
+    {
+        var request = URLRequest(url: try XCTUnwrap(URL(string: server + "/v3/get_headers")))
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try JSONSerialization.data(withJSONObject: ["identifier": identifier.base64EncodedString(), "adi_pb": adiPb])
+
+        let (data, _) = try await URLSession.shared.data(for: request)
+        let json = try XCTUnwrap(try JSONSerialization.jsonObject(with: data) as? [String: String])
+        if json["result"] == "GetHeadersError"
+        {
+            XCTAssertTrue(json["message"]?.contains("-45061") == true, json["message"] ?? "")
+            return nil
+        }
+        return try XCTUnwrap(json["X-Apple-I-MD-M"])
+    }
+
+    /// 列表里每一台都能用我们的身份完成注册;签发的 adi.pb 在同组的服务器上能用,
+    /// 换到另一组就不认。前者是「换台不用重输验证码」的前提,后者说明分组没有漏。
+    /// 走的是真实的苹果接口,但不涉及 Apple ID。
+    func testEveryServerProvisionsAndSharesStateWithinItsGroup() async throws
     {
         try skipUnlessNetworkTestsEnabled()
 
-        let server = try XCTUnwrap(URL(string: XiguaAnisetteServers.defaultServer))
-        let adiPb = try await AnisetteProvisioner(server: server, identity: .builtIn, identifier: randomIdentifier()).provision()
-        XCTAssertFalse(adiPb.isEmpty)
+        let addresses = XiguaAnisetteServers.builtIn.map(\.address)
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            for issuer in addresses
+            {
+                group.addTask {
+                    let identifier = self.randomIdentifier()
+                    let adiPb = try await AnisetteProvisioner(server: URL(string: issuer)!, identity: .builtIn, identifier: identifier).provision()
+                    for server in addresses
+                    {
+                        let machineID = try await self.machineID(at: server, identifier: identifier, adiPb: adiPb)
+                        XCTAssertEqual(machineID != nil, XiguaAnisetteServers.shareState(issuer, server), "\(issuer) → \(server)")
+                    }
+                }
+            }
+            try await group.waitForAll()
+        }
     }
 
     /// 截图里的报错就是这么来的:Android 方案的服务器在最后一步被苹果拒绝(-29003)。
     /// 这必须被认成"换一台再试",而不是让整个操作失败。
+    /// (截图里那台 ani.sidestore.zip 后来换了方案,2026-12-22 起改用 ani.xu30.top 测。)
     func testAndroidADIServerIsRejectedAsServerSpecific() async throws
     {
         try skipUnlessNetworkTestsEnabled()
 
         do
         {
-            _ = try await AnisetteProvisioner(server: URL(string: "https://ani.sidestore.zip")!, identity: .builtIn,
+            _ = try await AnisetteProvisioner(server: URL(string: "https://ani.xu30.top")!, identity: .builtIn,
                                               identifier: randomIdentifier()).provision()
-            XCTFail("ani.sidestore.zip 注册成功了:苹果可能又改了规则,该重新检查服务器列表")
+            XCTFail("ani.xu30.top 注册成功了:要么它换了方案,要么苹果又改了规则,该重新检查服务器列表")
         }
         catch let failure as AnisetteProvisioner.Failure
         {
@@ -301,9 +335,162 @@ final class XiguaAnisetteServersTests: XCTestCase
         XCTAssertEqual(reseeded.filter(\.isHidden).map(\.address), ["https://mac-ani.jkcoxson.com"])
     }
 
+    /// 换台顺序:先是选中的,再是和它共用注册信息的,最后才是要重新输验证码的。
+    /// 用户本地的顺序和网站上的可能不同,结果都得是这样。
+    func testServersSharingStateAreTriedFirst()
+    {
+        let (stik, side, mac, win) = ("https://ani.stikstore.app", "https://new.ani.sidestore.io",
+                                      "https://mac-ani.jkcoxson.com", "https://ani.jkcoxson.com")
+
+        XCTAssertEqual(XiguaAnisetteServers.tryOrder([stik, side, mac, win], preferring: side), [side, stik, mac, win])
+        XCTAssertEqual(XiguaAnisetteServers.tryOrder([side, stik, mac, win], preferring: mac), [mac, win, side, stik])
+        XCTAssertEqual(XiguaAnisetteServers.tryOrder([side, mac, stik], preferring: side), [side, stik, mac])
+        // 选中的那台已经不在列表里:从第一台开始。
+        XCTAssertEqual(XiguaAnisetteServers.tryOrder([stik, mac], preferring: "https://anisette.lillq.me"), [stik, mac])
+        XCTAssertEqual(XiguaAnisetteServers.tryOrder([], preferring: stik), [])
+    }
+
+    func testShareState()
+    {
+        XCTAssertTrue(XiguaAnisetteServers.shareState("ani.stikstore.app/", "https://new.ani.sidestore.io"))
+        XCTAssertTrue(XiguaAnisetteServers.shareState("https://example.com", "https://example.com"))
+        XCTAssertFalse(XiguaAnisetteServers.shareState("https://ani.stikstore.app", "https://ani.jkcoxson.com"))
+        XCTAssertFalse(XiguaAnisetteServers.shareState("https://example.com", "https://example.org"))
+    }
+
     func testReseedNeverHidesEverything()
     {
         let allHidden = XiguaAnisetteServers.builtIn.map { (address: $0.address, isHidden: true) }
         XCTAssertTrue(XiguaAnisetteServers.reseed(existing: allHidden).allSatisfy { !$0.isHidden })
+    }
+}
+
+/// 2026-12 有六天默认服务器出过故障,还有一台(Lill q)直接停运。手机原来只有「注册」
+/// 失败才换台;服务器首页还开着、取头返回 502 或超时的时候,整个操作就失败了。
+final class AnisetteFailoverTests: XCTestCase
+{
+    private let stik = "https://ani.stikstore.app"
+    private let side = "https://new.ani.sidestore.io"
+    private let mac = "https://mac-ani.jkcoxson.com"
+    private let win = "https://ani.jkcoxson.com"
+
+    private enum Behaviour { case works, forgot, down }
+
+    /// 跑一遍换台流程,返回用上的服务器(全都不行就是 nil)和依次做了什么。
+    private func run(preferring preferred: String, stateServer: String?, _ behaviours: [String: Behaviour] = [:],
+                     registering error: Error? = nil) async throws -> (server: String?, log: [String])
+    {
+        var log: [String] = []
+        let failover = AnisetteFailover<Void>(
+            resume: { server in
+                log.append("resume \(server)")
+                switch behaviours[server] ?? .works
+                {
+                case .works: return
+                case .forgot: throw AnisetteFailover<Void>.StateRefused(message: "-45061")
+                case .down: throw AnisetteProvisioner.Failure.server("HTTP 502")
+                }
+            },
+            register: { server in
+                log.append("register \(server)")
+                if let error { throw error }
+                if behaviours[server] == .down { throw AnisetteProvisioner.Failure.server("HTTP 502") }
+            }
+        )
+
+        let order = XiguaAnisetteServers.tryOrder([stik, side, mac, win], preferring: preferred)
+        do
+        {
+            return (try await failover.run(order, stateServer: stateServer).server, log)
+        }
+        catch let failure as AnisetteProvisioner.Failure where failure.isServerSpecific
+        {
+            return (nil, log)
+        }
+    }
+
+    func testStoredStateIsSimplyUsed() async throws
+    {
+        let result = try await run(preferring: side, stateServer: side)
+        XCTAssertEqual(result.server, side)
+        XCTAssertEqual(result.log, ["resume \(side)"])
+    }
+
+    /// 默认服务器挂了:同组的接手,不重新注册,所以不用输验证码。后台续签靠的就是这个。
+    func testAnOutageCostsNothingWhenARelatedServerIsUp() async throws
+    {
+        let result = try await run(preferring: side, stateServer: side, [side: .down])
+        XCTAssertEqual(result.server, stik)
+        XCTAssertEqual(result.log, ["resume \(side)", "resume \(stik)"])
+    }
+
+    /// 一整组都挂了才到另一组重新注册,而且不再去等已经知道挂了的。
+    func testRegistersElsewhereWhenTheWholeGroupIsDown() async throws
+    {
+        let result = try await run(preferring: stik, stateServer: stik, [stik: .down, side: .down, mac: .down])
+        XCTAssertEqual(result.server, win)
+        XCTAssertEqual(result.log, ["resume \(stik)", "resume \(side)", "register \(mac)", "register \(win)"])
+    }
+
+    /// 两台都说不认识这份 adi.pb(-45061):回到选中的那台重新注册。
+    func testStateNobodyKnowsIsReplacedAtThePreferredServer() async throws
+    {
+        let result = try await run(preferring: stik, stateServer: stik, [stik: .forgot, side: .forgot])
+        XCTAssertEqual(result.server, stik)
+        XCTAssertEqual(result.log, ["resume \(stik)", "resume \(side)", "register \(stik)"])
+    }
+
+    /// 用户自己换到另一组的服务器:照他选的来,不能因为旧的还能用就换回去。
+    func testSwitchingToAnUnrelatedServerRegistersThere() async throws
+    {
+        let result = try await run(preferring: mac, stateServer: stik)
+        XCTAssertEqual(result.server, mac)
+        XCTAssertEqual(result.log, ["register \(mac)"])
+    }
+
+    func testWithoutStateTheFirstWorkingServerRegisters() async throws
+    {
+        let result = try await run(preferring: stik, stateServer: nil, [stik: .down])
+        XCTAssertEqual(result.server, side)
+        XCTAssertEqual(result.log, ["register \(stik)", "register \(side)"])
+    }
+
+    func testEverythingDownTriesEachServerOnce() async throws
+    {
+        let result = try await run(preferring: stik, stateServer: stik, [stik: .down, side: .down, mac: .down, win: .down])
+        XCTAssertNil(result.server)
+        XCTAssertEqual(result.log.count, 4)
+    }
+
+    /// 苹果自己 503 时换服务器没用:立刻停下,把原因原样报出去。
+    func testAnAppleOutageEndsItAtOnce() async throws
+    {
+        do
+        {
+            _ = try await run(preferring: stik, stateServer: nil, registering: AppleServiceUnavailableError(httpStatus: 503))
+            XCTFail("应该抛错")
+        }
+        catch let error as AppleServiceUnavailableError
+        {
+            XCTAssertEqual(error.httpStatus, 503)
+        }
+    }
+
+    /// 苹果 503 时返回的真实页面(2026-12-22 抓的)。
+    func testAppleOutagePageIsRecognised()
+    {
+        let page = """
+        <html>
+        <head><title>503 Service Temporarily Unavailable</title></head>
+        <body>
+        <center><h1>503 Service Temporarily Unavailable</h1></center>
+        <hr><center>Apple</center>
+        </body>
+        </html>
+        """
+        XCTAssertEqual(AppleServiceUnavailableError(errorPage: page)?.httpStatus, 503)
+        XCTAssertNil(AppleServiceUnavailableError(errorPage: "<html><head><title>403 Forbidden</title></head></html>"))
+        XCTAssertNil(AppleServiceUnavailableError(errorPage: "<title>5000 apps</title>"))
+        XCTAssertNil(AppleServiceUnavailableError(errorPage: ""))
     }
 }

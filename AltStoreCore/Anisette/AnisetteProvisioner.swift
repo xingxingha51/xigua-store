@@ -78,7 +78,8 @@ public struct AnisetteProvisioner
     /// Runs the whole exchange and returns the adi.pb (base64) the server issues.
     ///
     /// Throws `Failure` for anything the anisette server or Apple's answers are
-    /// to blame for; network errors reaching Apple come through as they are.
+    /// to blame for, `AppleServiceUnavailableError` when Apple's service is down;
+    /// network errors reaching Apple come through as they are.
     public func provision() async throws -> String
     {
         let endpoints = try await self.lookup()
@@ -179,7 +180,8 @@ private extension AnisetteProvisioner
         var request = self.appleRequest(URL(string: "https://gsa.apple.com/grandslam/GsService2/lookup")!)
         request.httpMethod = "GET"
 
-        let (data, _) = try await self.session.data(for: request)
+        let (data, response) = try await self.session.data(for: request)
+        try Self.checkAppleIsUp(response)
         guard let plist = (try? PropertyListSerialization.propertyList(from: data, format: nil)) as? [String: Any],
               let urls = plist["urls"] as? [String: Any],
               let start = (urls["midStartProvisioning"] as? String).flatMap(URL.init(string:)),
@@ -273,6 +275,7 @@ private extension AnisetteProvisioner
                                                               format: .xml, options: 0)
 
         let (data, response) = try await self.session.data(for: request)
+        try Self.checkAppleIsUp(response)
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
 
         guard let plist = (try? PropertyListSerialization.propertyList(from: data, format: nil)) as? [String: Any] else {
@@ -325,8 +328,17 @@ private extension AnisetteProvisioner
         }
     }
 
+    /// Another anisette server wouldn't help with that, so it isn't a `Failure`.
+    static func checkAppleIsUp(_ response: URLResponse) throws
+    {
+        if let status = (response as? HTTPURLResponse)?.statusCode, (500...599).contains(status)
+        {
+            throw AppleServiceUnavailableError(httpStatus: status)
+        }
+    }
+
     /// Apple puts `ec`/`em` in a `Status` dictionary; a page that isn't a
-    /// plist at all (an HTML 503) leaves only the HTTP status.
+    /// plist at all leaves only the HTTP status.
     static func rejection(at step: Failure.Step, response: [String: Any], httpStatus: Int) -> Failure
     {
         let status = response["Status"] as? [String: Any] ?? response

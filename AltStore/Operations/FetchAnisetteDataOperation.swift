@@ -41,10 +41,7 @@ final class FetchAnisetteDataOperation: ResultOperation<ALTAnisetteData>, Operat
         }
     }
 
-    /// Works down the server list from the preferred one. A server that can't
-    /// register a device for us (Apple has refused every Android-ADI server
-    /// since Nov 2026) hands over to the next one instead of failing the
-    /// operation; any other error still ends it.
+    /// Works down the server list from the preferred one, see `AnisetteFailover`.
     private nonisolated func execute() async throws {
         if let error = self.context.error {
             throw error
@@ -54,66 +51,43 @@ final class FetchAnisetteDataOperation: ResultOperation<ALTAnisetteData>, Operat
         let viewContext = self.context.presentingViewController
         self.verboseLog("Client-Info: \(self.identity.clientInfo)")
 
-        let servers = await AnisetteServersManager.shared.getActiveServerURLs()
-        guard !servers.isEmpty else {
+        let servers = await AnisetteServersManager.shared.getActiveServerURLs().filter { URL(string: $0) != nil }
+        let ordered = XiguaAnisetteServers.tryOrder(servers, preferring: UserDefaults.standard.menuAnisetteURL)
+        guard let preferred = ordered.first else {
             throw NSError(domain: "AnisetteError", code: 0, userInfo: [NSLocalizedDescriptionKey: "No anisette servers configured."])
         }
 
-        let startIndex = servers.firstIndex(of: UserDefaults.standard.menuAnisetteURL) ?? 0
-        let ordered = Array(servers[startIndex...] + servers[..<startIndex])
-
-        var lastFailure: AnisetteProvisioner.Failure?
-
-        for (triedCount, address) in ordered.enumerated() {
-            guard let url = URL(string: address) else {
-                self.verboseLog("Skipping invalid URL: \(address)")
-                continue
+        let failover = AnisetteFailover<ALTAnisetteData>(
+            resume: { try await self.resume(at: $0) },
+            register: { try await self.register(at: $0) },
+            didFail: { address, reason in
+                self.debugLog("Anisette server \(address) failed: \(reason)")
+                self.showToast(viewContext, "\(Self.displayName(address)) 用不了(\(reason)),换下一台试试…")
             }
-            let name = url.host ?? address
+        )
 
-            do {
-                guard try await self.pingServer(url) else {
-                    self.verboseLog("Failed to reach server: \(address), trying next server.")
-                    self.showToast(viewContext, "连不上 Anisette 服务器 \(name),换下一台试试…")
-                    continue
-                }
-            } catch {
-                self.verboseLog("Error reaching server: \(address) (\(error.localizedDescription)), trying next server.")
-                self.showToast(viewContext, "连不上 Anisette 服务器 \(name),换下一台试试…")
-                continue
+        do {
+            let (server, anisetteData) = try await failover.run(ordered, stateServer: self.storedStateServer)
+            if server != preferred {
+                self.showToast(viewContext, "改用 Anisette 服务器 \(Self.displayName(server))")
             }
+            self.finish(.success(anisetteData))
+        } catch {
+            // Whatever adi.pb there is still belongs to the server we started from.
+            UserDefaults.standard.menuAnisetteURL = preferred
 
-            self.url = url
-            UserDefaults.standard.menuAnisetteURL = address
-            self.verboseLog("Anisette URL: \(address)")
-            if triedCount > 0 {
-                self.showToast(viewContext, "改用 Anisette 服务器 \(name)")
-            }
+            guard let failure = error as? AnisetteProvisioner.Failure, failure.isServerSpecific else { throw error }
 
-            do {
-                let anisetteData = try await self.fetchAnisetteData(from: address)
-                self.finish(.success(anisetteData))
-                return
-            } catch let failure as AnisetteProvisioner.Failure where failure.isServerSpecific {
-                self.debugLog("Anisette server \(address) failed: \(failure.localizedDescription). Trying the next server.")
-                lastFailure = failure
-                self.showToast(viewContext, "\(name) 用不了(\(failure.localizedDescription)),换下一台试试…")
+            // A corrected list, or identity, may already be published.
+            Task {
+                await AnisetteServersManager.shared.syncOnFailureIfNeeded()
             }
+            throw OperationError.provisioningError(result: "试过的 Anisette 服务器都不能用", message: "(最后一台:\(failure.localizedDescription))")
         }
+    }
 
-        // A corrected list, or identity, may already be published.
-        Task {
-            await AnisetteServersManager.shared.syncOnFailureIfNeeded()
-        }
-
-        if let lastFailure {
-            throw OperationError.provisioningError(result: "试过的 Anisette 服务器都不能用", message: "(最后一台:\(lastFailure.localizedDescription))")
-        }
-
-        // Nothing was reachable. Start from the next server next time, so
-        // retries cycle through the list.
-        UserDefaults.standard.menuAnisetteURL = ordered[ordered.count > 1 ? 1 : 0]
-        throw NSError(domain: "AnisetteError", code: 0, userInfo: [NSLocalizedDescriptionKey: "No valid server found."])
+    private static func displayName(_ address: String) -> String {
+        URL(string: address)?.host ?? address
     }
 
     private func showToast(_ viewContext: UIViewController?, _ message: String) {
@@ -123,20 +97,34 @@ final class FetchAnisetteDataOperation: ResultOperation<ALTAnisetteData>, Operat
         }
     }
 
-    private func pingServer(_ url: URL) async throws -> Bool {
-        var request = URLRequest(url: url)
-        request.timeoutInterval = 10 // Timeout after 10 seconds
-
-        let (_, response) = try await URLSession.shared.data(for: request)
-        let httpResponse = response as? HTTPURLResponse
-        let statusCode = httpResponse?.statusCode
-
-        guard let statusCode = statusCode,
-              (200...299).contains(statusCode) else {
-            return false
+    /// Makes `address` the server in use, once its front page answers.
+    private func connect(to address: String) async throws {
+        guard let url = URL(string: address) else {
+            throw AnisetteProvisioner.Failure.server("地址不对")
         }
 
-        return true
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 10
+
+        let (_, response) = try await self.serverData(for: request)
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        guard (200...299).contains(status) else {
+            throw AnisetteProvisioner.Failure.server("HTTP \(status)")
+        }
+
+        self.url = url
+        UserDefaults.standard.menuAnisetteURL = address
+        self.verboseLog("Anisette URL: \(address)")
+    }
+
+    /// A request to the anisette server. Not getting through to it is that
+    /// server's failure, so that the next one is tried.
+    private func serverData(for request: URLRequest) async throws -> (Data, URLResponse) {
+        do {
+            return try await URLSession.shared.data(for: request)
+        } catch let error as URLError where error.code != .cancelled {
+            throw AnisetteProvisioner.Failure.server(error.localizedDescription)
+        }
     }
 
     // MARK: - V3
@@ -146,18 +134,44 @@ final class FetchAnisetteDataOperation: ResultOperation<ALTAnisetteData>, Operat
         let data: Data
     }
 
-    private enum AnisetteV3Error: Error {
-        /// -45061: the server has no record of this adi.pb.
-        case notProvisioned
+    private typealias StateRefused = AnisetteFailover<ALTAnisetteData>.StateRefused
+
+    /// The server the stored adi.pb belongs to, if it can be used under the
+    /// current identity.
+    private var storedStateServer: String? {
+        let keychain = Keychain.shared
+        guard keychain.adiPb != nil, let server = keychain.adiPbServer else { return nil }
+        guard keychain.adiPbClientInfo == self.identity.clientInfo else {
+            self.verboseLog("adi.pb was issued under \(keychain.adiPbClientInfo ?? "an unrecorded identity"); provisioning again")
+            return nil
+        }
+        return XiguaAnisetteServers.normalize(server)
     }
 
-    /// Anisette from the server at `address`: straight from the stored adi.pb
-    /// when this server issued it under the current identity, otherwise after
-    /// provisioning anew.
-    ///
-    /// Throws `AnisetteProvisioner.Failure` when the server can't serve us, so
-    /// the caller can move on to the next one.
-    private func fetchAnisetteData(from address: String) async throws -> ALTAnisetteData {
+    /// Anisette from the stored adi.pb, which `address` issued or shares.
+    private func resume(at address: String) async throws -> ALTAnisetteData {
+        try await self.connect(to: address)
+
+        let keychain = Keychain.shared
+        guard let adiPb = keychain.adiPb, try await self.isV3Server() else {
+            throw StateRefused(message: "没有可用的 adi.pb")
+        }
+
+        let anisetteData = try await self.fetchAnisetteV3(identifier: try self.deviceIdentifier(), adiPb: adiPb)
+
+        let server = XiguaAnisetteServers.normalize(address)
+        if keychain.adiPbServer.map(XiguaAnisetteServers.normalize) != server {
+            self.debugLog("Using adi.pb from \(keychain.adiPbServer ?? "?") at \(server)")
+            keychain.adiPbServer = server
+        }
+        return anisetteData
+    }
+
+    /// Anisette after provisioning a new device at `address`. The stored adi.pb
+    /// is kept until the new one has been issued.
+    private func register(at address: String) async throws -> ALTAnisetteData {
+        try await self.connect(to: address)
+
         guard try await self.isV3Server() else {
             return try await self.handleV1()
         }
@@ -165,22 +179,6 @@ final class FetchAnisetteDataOperation: ResultOperation<ALTAnisetteData>, Operat
         let identifier = try self.deviceIdentifier()
         let keychain = Keychain.shared
         let server = XiguaAnisetteServers.normalize(address)
-
-        if let adiPb = keychain.adiPb {
-            let issuer = keychain.adiPbServer.map(XiguaAnisetteServers.normalize)
-            if issuer == server && keychain.adiPbClientInfo == self.identity.clientInfo {
-                do {
-                    return try await self.fetchAnisetteV3(identifier: identifier, adiPb: adiPb)
-                } catch AnisetteV3Error.notProvisioned {
-                    self.verboseLog("The server has no record of our adi.pb (-45061); provisioning again")
-                    keychain.adiPb = nil
-                }
-            } else {
-                // Kept until a new one is issued: should provisioning fail
-                // here, it still works at the server that issued it.
-                self.verboseLog("adi.pb was issued by \(issuer ?? "an unrecorded server") under \(keychain.adiPbClientInfo ?? "an unrecorded identity"); provisioning again at \(server)")
-            }
-        }
 
         self.verboseLog("Provisioning at \(server)")
         let adiPb = try await AnisetteProvisioner(server: self.url!, identity: self.identity, identifier: identifier.data).provision()
@@ -190,7 +188,12 @@ final class FetchAnisetteDataOperation: ResultOperation<ALTAnisetteData>, Operat
         keychain.adiPbIDCase = AnisetteIdentifierCase.ours.rawValue
         self.debugLog("Provisioning succeeded at \(server)")
 
-        return try await self.fetchAnisetteV3(identifier: identifier, adiPb: adiPb)
+        do {
+            return try await self.fetchAnisetteV3(identifier: identifier, adiPb: adiPb)
+        } catch let refusal as StateRefused {
+            // Its own, moments ago: something is wrong with this server.
+            throw AnisetteProvisioner.Failure.server(refusal.message)
+        }
     }
 
     /// The identifier anisette is generated for, created on first use.
@@ -222,12 +225,7 @@ final class FetchAnisetteDataOperation: ResultOperation<ALTAnisetteData>, Operat
         var request = URLRequest(url: self.url!.appendingPathComponent("v3").appendingPathComponent("client_info"))
         request.timeoutInterval = 15
 
-        let data: Data
-        do {
-            (data, _) = try await URLSession.shared.data(for: request)
-        } catch let error as URLError where error.code != .cancelled {
-            throw AnisetteProvisioner.Failure.server(error.localizedDescription)
-        }
+        let (data, _) = try await self.serverData(for: request)
 
         guard let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
             // An error page: the server is down even though its front page answered.
@@ -251,7 +249,11 @@ final class FetchAnisetteDataOperation: ResultOperation<ALTAnisetteData>, Operat
         ], options: [])
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
 
-        let (data, response) = try await URLSession.shared.data(for: request)
+        let (data, response) = try await self.serverData(for: request)
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        guard (200...299).contains(status) else {
+            throw AnisetteProvisioner.Failure.server("HTTP \(status)")
+        }
         return try self.extractAnisetteData(data, response as? HTTPURLResponse, v3: true, identifier: identifier)
     }
 
@@ -259,9 +261,9 @@ final class FetchAnisetteDataOperation: ResultOperation<ALTAnisetteData>, Operat
 
     private func extractAnisetteData(_ data: Data, _ response: HTTPURLResponse?, v3: Bool, identifier: DeviceIdentifier? = nil) throws -> ALTAnisetteData {
         // make sure this JSON is in the format we expect
-        guard let json = try JSONSerialization.jsonObject(with: data, options: []) as? [String: String] else {
+        guard let json = (try? JSONSerialization.jsonObject(with: data, options: [])) as? [String: String] else {
             if v3 {
-                throw OperationError.anisetteV3Error(message: "Invalid anisette (the returned data may not be in JSON)")
+                throw AnisetteProvisioner.Failure.server("返回的不是 anisette 数据")
             } else {
                 throw OperationError.anisetteV1Error(message: "Invalid anisette (the returned data may not be in JSON)")
             }
@@ -269,11 +271,13 @@ final class FetchAnisetteDataOperation: ResultOperation<ALTAnisetteData>, Operat
 
         if v3, json["result"] == "GetHeadersError" {
             let message = json["message"]
-            self.verboseLog("Error getting V3 headers: \(message ?? "no message")")
+            self.debugLog("Error getting V3 headers: \(message ?? "no message")")
+            // -45061: the server has no record of this adi.pb. Anything else is
+            // trouble at its end, which is no reason to give up our device.
             if let message, message.contains("-45061") {
-                throw AnisetteV3Error.notProvisioned
+                throw StateRefused(message: message)
             }
-            throw OperationError.anisetteV3Error(message: message ?? "Unknown error")
+            throw AnisetteProvisioner.Failure.server(message ?? "GetHeadersError")
         }
 
         // for some reason serial number isn't needed but it doesn't work unless it has a value
@@ -320,7 +324,7 @@ final class FetchAnisetteDataOperation: ResultOperation<ALTAnisetteData>, Operat
         guard let anisette = ALTAnisetteData(json: formattedJSON) else {
             self.debugLog("Anisette is invalid!!!!")
             if v3 {
-                throw OperationError.anisetteV3Error(message: "Invalid anisette (the returned data may not have all the required fields)")
+                throw AnisetteProvisioner.Failure.server("返回的 anisette 数据不完整")
             } else {
                 throw OperationError.anisetteV1Error(message: "Invalid anisette (the returned data may not have all the required fields)")
             }

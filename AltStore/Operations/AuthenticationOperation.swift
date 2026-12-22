@@ -68,6 +68,7 @@ final class AuthenticationOperation: ResultOperation<(ALTTeam, ALTCertificate?, 
     private let operationQueue = OperationQueue()
     
     private var submitCodeAction: UIAlertAction?
+    private var didAskForVerificationCode = false
     
     let skipDeviceRegistration: Bool
     let skipCertificateProvisioning: Bool
@@ -469,7 +470,29 @@ final class AuthenticationOperation: ResultOperation<(ALTTeam, ALTCertificate?, 
         return (account, session)
     }
     
+    /// How long to wait before trying again when Apple's sign-in service is down.
+    /// Some requests still get through while it is.
+    private static let appleRetryDelays: [TimeInterval] = [3, 8]
+
+    /// Signs in, riding out short outages of Apple's service. Not once a
+    /// verification code has been asked for: starting over asks for another.
     private func authenticate(appleID: String, password: String) async throws -> (ALTAccount, ALTAppleAPISession) {
+        var delays = Self.appleRetryDelays[...]
+        while true {
+            self.didAskForVerificationCode = false
+            do {
+                return try await self.authenticateOnce(appleID: appleID, password: password)
+            } catch {
+                guard let outage = AppleServiceUnavailableError(signInError: error) else { throw error }
+                guard !self.didAskForVerificationCode, let delay = delays.popFirst() else { throw outage }
+
+                self.debugLog("[Authentication] Apple's sign-in service answered HTTP \(outage.httpStatus); trying again in \(delay) s")
+                try await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+            }
+        }
+    }
+
+    private func authenticateOnce(appleID: String, password: String) async throws -> (ALTAccount, ALTAppleAPISession) {
         self.appleIDEmailAddress = appleID
         
         let anisetteData = try await withCheckedThrowingContinuation { (c: CheckedContinuation<ALTAnisetteData, any Error>) in
@@ -485,6 +508,7 @@ final class AuthenticationOperation: ResultOperation<(ALTTeam, ALTCertificate?, 
             
             if let presentingViewController = self.presentingViewController {
                 verificationHandler = { (completionHandler) in
+                    self.didAskForVerificationCode = true
                     Task { @MainActor in
                         let alertController = UIAlertController(title: NSLocalizedString("Please enter the 6-digit verification code that was sent to your Apple devices.", comment: ""), message: nil, preferredStyle: .alert)
                         alertController.addTextField { (textField) in
