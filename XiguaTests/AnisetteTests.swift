@@ -493,4 +493,17 @@ final class AnisetteFailoverTests: XCTestCase
         XCTAssertNil(AppleServiceUnavailableError(errorPage: "<title>5000 apps</title>"))
         XCTAssertNil(AppleServiceUnavailableError(errorPage: ""))
     }
+
+    /// -29004 要换新设备才有用;用户看到的说明不能让人以为是账号或密码错了。
+    func testDeviceRefusalSaysWhatToDo()
+    {
+        XCTAssertEqual(AppleDeviceRefusedError.code, -29004)
+        XCTAssertEqual(AppleDeviceRefusedError.retryDelays.count, 6)
+
+        let foreground = AppleDeviceRefusedError(triedNewDevices: true).localizedDescription
+        let background = AppleDeviceRefusedError(triedNewDevices: false).localizedDescription
+        XCTAssertTrue(foreground.contains("-29004") && foreground.contains("不是你的账号或密码有问题"))
+        XCTAssertTrue(background.contains("打开 App"))
+        XCTAssertNotEqual(foreground, background)
+    }
 }

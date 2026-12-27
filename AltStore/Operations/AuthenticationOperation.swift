@@ -432,7 +432,10 @@ final class AuthenticationOperation: ResultOperation<(ALTTeam, ALTCertificate?, 
                     }
                 }
             }
-            authenticationViewController.completionHandler = { (result) in
+            authenticationViewController.completionHandler = { [weak authenticationViewController] (result) in
+                // Only once: a sign-in under way when the user cancels may still
+                // succeed, and resuming a second time would crash.
+                authenticationViewController?.completionHandler = nil
                 if let (account, session, password) = result {
                     // We presented the Auth UI and the user signed in.
                     // In this case, we'll assume we should show the instructions again.
@@ -474,14 +477,40 @@ final class AuthenticationOperation: ResultOperation<(ALTTeam, ALTCertificate?, 
     /// Some requests still get through while it is.
     private static let appleRetryDelays: [TimeInterval] = [3, 8]
 
-    /// Signs in, riding out short outages of Apple's service. Not once a
+    /// Signs in, riding out short outages of Apple's service, and replacing the
+    /// device when Apple turns it down (see AppleDeviceRefusedError). Not once a
     /// verification code has been asked for: starting over asks for another.
     private func authenticate(appleID: String, password: String) async throws -> (ALTAccount, ALTAppleAPISession) {
         var delays = Self.appleRetryDelays[...]
+        var newDeviceDelays = AppleDeviceRefusedError.retryDelays[...]
         while true {
+            try self.checkCancellation()
             self.didAskForVerificationCode = false
             do {
                 return try await self.authenticateOnce(appleID: appleID, password: password)
+            } catch let error as NSError where error.domain == ALTUnderlyingAppleAPIErrorDomain && error.code == AppleDeviceRefusedError.code {
+                guard !self.didAskForVerificationCode else { throw error }
+                try self.checkCancellation()
+                // A new device needs a verification code, so there has to be
+                // someone to enter it. Leave everything as it is otherwise.
+                guard self.presentingViewController != nil else {
+                    throw AppleDeviceRefusedError(triedNewDevices: false)
+                }
+
+                // This device is of no more use, also to the next sign-in. The
+                // identifier goes too, as in the helper; whether Apple goes by
+                // it isn't known.
+                Keychain.shared.adiPb = nil
+                Keychain.shared.identifier = nil
+                guard let delay = newDeviceDelays.popFirst() else {
+                    throw AppleDeviceRefusedError(triedNewDevices: true)
+                }
+
+                let total = AppleDeviceRefusedError.retryDelays.count
+                let attempt = total - newDeviceDelays.count
+                self.debugLog("[Authentication] Apple turned the device down (\(error.code)); registering another in \(delay) s (\(attempt)/\(total))")
+                await self.showNewDeviceToast(attempt: attempt, total: total)
+                try await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
             } catch {
                 guard let outage = AppleServiceUnavailableError(signInError: error) else { throw error }
                 guard !self.didAskForVerificationCode, let delay = delays.popFirst() else { throw outage }
@@ -490,6 +519,21 @@ final class AuthenticationOperation: ResultOperation<(ALTTeam, ALTCertificate?, 
                 try await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
             }
         }
+    }
+
+    /// The sign-in screen can be cancelled at any time, also while waiting to try
+    /// again or registering a device.
+    private func checkCancellation() throws {
+        if self.isFinished || self.isCancelled { throw OperationError.cancelled }
+    }
+
+    @MainActor
+    private func showNewDeviceToast(attempt: Int, total: Int) {
+        // The sign-in screen, when it is up, covers the presenting one.
+        let isSigningInHere = self.navigationController.presentingViewController != nil
+        guard let viewController = isSigningInHere ? self.navigationController : self.presentingViewController else { return }
+        ToastView(text: NSLocalizedString("苹果拒绝了设备身份,正在换一个重试", comment: ""), detailText: "\(attempt)/\(total)")
+            .show(in: viewController)
     }
 
     private func authenticateOnce(appleID: String, password: String) async throws -> (ALTAccount, ALTAppleAPISession) {
@@ -502,6 +546,7 @@ final class AuthenticationOperation: ResultOperation<(ALTTeam, ALTCertificate?, 
             }
             self.operationQueue.addOperation(fetchAnisetteDataOperation)
         }
+        try self.checkCancellation()
         
         return try await withCheckedThrowingContinuation { continuation in
             let verificationHandler: ((@escaping (String?) -> Void) -> Void)?

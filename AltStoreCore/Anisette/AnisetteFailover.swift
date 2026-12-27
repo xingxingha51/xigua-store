@@ -143,3 +143,34 @@ public struct AppleServiceUnavailableError: LocalizedError, Equatable
         "苹果的登录服务暂时不可用(HTTP \(self.httpStatus)),不是你的账号或密码有问题。过几分钟再试。"
     }
 }
+
+/// Apple turning down the device we sign in from (-29004, "possible environment
+/// mismatch").
+///
+/// Since about 2026-12-22 it does that to many newly registered devices,
+/// seemingly at random. Asking again gets the same answer; registering anew may
+/// not. The helper does the same (sideload-helper, `account.rs`).
+public struct AppleDeviceRefusedError: LocalizedError, Equatable
+{
+    public static let code = -29004
+
+    /// How long to wait before registering yet another device; as many tries as
+    /// there are waits. How many devices it takes varies: 28 of 67 were accepted
+    /// on 2026-12-24, 4 of 40 on 2026-12-26. Going much faster is no use: at some
+    /// 35 registrations a minute about a quarter of them failed at Apple's end.
+    public static let retryDelays: [TimeInterval] = [1, 2, 3, 4, 5, 5]
+
+    /// Whether other devices were tried. Not in the background, where nobody can
+    /// enter the verification code a new device needs.
+    public let triedNewDevices: Bool
+
+    public init(triedNewDevices: Bool)
+    {
+        self.triedNewDevices = triedNewDevices
+    }
+
+    public var errorDescription: String? {
+        let reason = "苹果拒绝了这次登录用的设备身份(\(Self.code)),不是你的账号或密码有问题。"
+        return reason + (self.triedNewDevices ? "已经自动换新身份试了几次,过几分钟再登录一次。" : "请打开 App 手动刷新一次,按提示输入验证码。")
+    }
+}
