@@ -511,6 +511,8 @@ final class AuthenticationOperation: ResultOperation<(ALTTeam, ALTCertificate?, 
                 self.debugLog("[Authentication] Apple turned the device down (\(error.code)); registering another in \(delay) s (\(attempt)/\(total))")
                 await self.showNewDeviceToast(attempt: attempt, total: total)
                 try await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+            } catch let error as NSError where error.domain == ALTUnderlyingAppleAPIErrorDomain && error.code == AppleSignInRefusedError.code {
+                throw AppleSignInRefusedError()
             } catch {
                 guard let outage = AppleServiceUnavailableError(signInError: error) else { throw error }
                 guard !self.didAskForVerificationCode, let delay = delays.popFirst() else { throw outage }

@@ -280,8 +280,8 @@ final class FetchAnisetteDataOperation: ResultOperation<ALTAnisetteData>, Operat
             throw AnisetteProvisioner.Failure.server(message ?? "GetHeadersError")
         }
 
-        // for some reason serial number isn't needed but it doesn't work unless it has a value
-        var formattedJSON: [String: String] = ["deviceSerialNumber": "0"]
+        // The same one the device was registered with (see AnisetteIdentity).
+        var formattedJSON: [String: String] = ["deviceSerialNumber": AnisetteIdentity.serialNumber]
         if let machineID = json["X-Apple-I-MD-M"] { formattedJSON["machineID"] = machineID }
         if let oneTimePassword = json["X-Apple-I-MD"] { formattedJSON["oneTimePassword"] = oneTimePassword }
         if let routingInfo = json["X-Apple-I-MD-RINFO"] { formattedJSON["routingInfo"] = routingInfo }

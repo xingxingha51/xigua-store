@@ -144,6 +144,24 @@ public struct AppleServiceUnavailableError: LocalizedError, Equatable
     }
 }
 
+/// Apple refusing the account information before it has seen the password
+/// (-20970).
+///
+/// That happens for an Apple ID that doesn't exist, but since 2026-12-25 also for
+/// any sign-in that doesn't name its app the way Apple wants. Apple's own text
+/// blames the user's typing, and people who believe it retry until the account
+/// is locked.
+public struct AppleSignInRefusedError: LocalizedError, Equatable
+{
+    public static let code = -20970
+
+    public init() {}
+
+    public var errorDescription: String? {
+        "苹果没有接受这次登录(\(Self.code))。这一步还没有核对密码,请先检查 Apple ID 有没有输错;没输错的话,多半是苹果又改了登录规则,请更新到最新版。不要反复重试,账号可能被锁定。"
+    }
+}
+
 /// Apple turning down the device we sign in from (-29004, "possible environment
 /// mismatch").
 ///

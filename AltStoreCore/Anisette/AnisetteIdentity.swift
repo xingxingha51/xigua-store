@@ -31,6 +31,12 @@ import Foundation
 /// See `Keychain.adiPbClientInfo`.
 public struct AnisetteIdentity: Equatable, Sendable
 {
+    /// Sent when registering a device and when signing in. Apple turns down
+    /// nearly every device registered without one (-29004, since about
+    /// 2026-12-22); the value is the one isideload uses. Keep identical to the
+    /// helper's: exported accounts carry a device registered with it.
+    public static let serialNumber = "C02000000000"
+
     public let clientInfo: String
     public let userAgent: String
 

@@ -290,6 +290,7 @@ private extension AnisetteProvisioner
         request.timeoutInterval = 15
         request.setValue(self.identity.clientInfo, forHTTPHeaderField: "X-Mme-Client-Info")
         request.setValue(self.identity.userAgent, forHTTPHeaderField: "User-Agent")
+        request.setValue(AnisetteIdentity.serialNumber, forHTTPHeaderField: "X-Apple-I-SRL-NO")
         request.setValue("text/x-xml-plist", forHTTPHeaderField: "Content-Type")
         request.setValue("*/*", forHTTPHeaderField: "Accept")
         request.setValue(Self.localUserID(for: self.identifier), forHTTPHeaderField: "X-Apple-I-MD-LU")

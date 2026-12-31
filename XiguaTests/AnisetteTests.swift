@@ -494,6 +494,32 @@ final class AnisetteFailoverTests: XCTestCase
         XCTAssertNil(AppleServiceUnavailableError(errorPage: ""))
     }
 
+    /// -20970 在核对密码之前就返回,说明里不能让人去反复试密码(会锁号)。
+    func testSignInRefusalDoesNotBlameThePassword()
+    {
+        XCTAssertEqual(AppleSignInRefusedError.code, -20970)
+        let text = AppleSignInRefusedError().localizedDescription
+        XCTAssertTrue(text.contains("-20970") && text.contains("不要反复重试"))
+        XCTAssertFalse(text.contains("密码错"))
+    }
+
+    /// 注册时不带序列号的设备,登录时几乎都会被苹果拒绝(-29004)。
+    func testRegistrationSendsTheSerialNumber() async throws
+    {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [RequestRecorder.self]
+        RequestRecorder.last = nil
+
+        let provisioner = AnisetteProvisioner(server: try XCTUnwrap(URL(string: "https://ani.example.com")),
+                                              identity: .builtIn, identifier: Data(repeating: 1, count: 16),
+                                              session: URLSession(configuration: configuration))
+        _ = try? await provisioner.provision()
+
+        let request = try XCTUnwrap(RequestRecorder.last)
+        XCTAssertEqual(request.url?.host, "gsa.apple.com")
+        XCTAssertEqual(request.value(forHTTPHeaderField: "X-Apple-I-SRL-NO"), "C02000000000")
+    }
+
     /// -29004 要换新设备才有用;用户看到的说明不能让人以为是账号或密码错了。
     func testDeviceRefusalSaysWhatToDo()
     {
@@ -506,4 +532,21 @@ final class AnisetteFailoverTests: XCTestCase
         XCTAssertTrue(background.contains("打开 App"))
         XCTAssertNotEqual(foreground, background)
     }
+}
+
+/// 记下请求,然后让它失败,不真的联网。
+private final class RequestRecorder: URLProtocol
+{
+    nonisolated(unsafe) static var last: URLRequest?
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading()
+    {
+        Self.last = self.request
+        self.client?.urlProtocol(self, didFailWithError: URLError(.notConnectedToInternet))
+    }
+
+    override func stopLoading() {}
 }

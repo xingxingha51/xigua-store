@@ -13,5 +13,7 @@
 
 [submodule "Dependencies/AltSign"]
     path = Dependencies/AltSign
-    url = https://github.com/SideStore/AltSign
-    branch = master
+    # 我们的分支。登录请求要报应用名和序列号,否则苹果返回 -20970 / -29004,
+    # 上游还没修。改动只在 Sources/ALTAppleAPI+Authentication.swift。
+    url = https://github.com/xingxingha51/xigua-altsign
+    branch = xigua-develop
